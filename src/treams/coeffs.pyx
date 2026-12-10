@@ -15,6 +15,7 @@ interface (Fresnel coefficients).
    mie
    mie_cyl
    fresnel
+   mie_feibelman
 
 """
 
@@ -614,4 +615,213 @@ Returns:
 """,  # docstring
     0,  # unused
     "(),(),(),(a),(b),(b),(b)->(2,2)",  # signature
+)
+
+# ---------------------------------------------------------------------------
+# Feibelman d-parameter extensions
+#
+# Variants of mie, fresnel and mie_cyl that include surface response
+# functions (Feibelman d-parameters) at each interface.
+# ---------------------------------------------------------------------------
+
+cdef void _interface_feibelman(long l, double complex x[2][2], double complex *z, double complex dperp, double complex dpar, long ncols, double complex *m) nogil:
+    """Fill a matrix for the relation at a spherical interface with Feibelman parameters.
+
+    Generalizes `_interface` (ncols = 4) and `_innermost_interface` (ncols = 2) to the
+    Feibelman boundary conditions
+        E_1,par - E_0,par = -d_perp grad_par (E_1,r - E_0,r)
+        H_1,par - H_0,par = i omega d_par (D_1,par - D_0,par) x r
+    with side 0 inside and side 1 outside. For dperp = dpar = 0 it equals `_interface`.
+
+    Note:
+        The result is stored in column major order, because it is later processed with
+        Fortran routines.
+
+    Args:
+        l: Degree of the coefficient
+        x: Size parameters in the corresponding media, with the first dimension indexing
+            the side and the second parameter the helicity
+        z: Impedances
+        dperp: Feibelman parameter scaled as l (l + 1) d_perp / R, where R is the
+            radius of the interface
+        dpar: Feibelman parameter scaled as d_par / R
+        ncols: Number of columns, 4 for a general interface, 2 for the innermost one
+        m: Return array, indexing regular and scattered modes and both helicities
+    """
+    cdef double complex zeta = z[1] / z[0]
+    cdef double complex xo, xb, xi, j, psi, h, chi, f, g
+    cdef double complex al, be, ga, det, ma0, ma1, mb0, mb1, A, B
+    cdef long p, q, col
+    cdef double s, st
+    for p in range(2):
+        # outer helicity s and the size parameter of the other helicity
+        s = 2 * p - 1
+        xo = x[1][p]
+        xb = x[1][1 - p]
+        j = sc.spherical_jn(l, xo, 0)
+        psi = sc.spherical_jn(l, xo, 1) + j / xo
+        h = cs.spherical_hankel1(l, xo)
+        chi = cs.spherical_hankel1_d(l, xo) + h / xo
+        al = dperp * (1 / xo + 1 / xb) + (xb - xo) * dpar
+        be = xb * (xb - xo) * dpar * dpar
+        ga = dpar * (xo + xb)
+        det = -1j / (xo * xo) * (4 + 2 * be - al * ga)
+        # 2x2 system for (a_s, b_s): [[ma0, ma1], [mb0, mb1]]
+        ma0 = 2 * psi + al * j
+        ma1 = 2 * chi + al * h
+        mb0 = (2 + be) * j + ga * psi
+        mb1 = (2 + be) * h + ga * chi
+        for q in range(2):
+            # inner helicity t, st = s * t
+            st = s * (2 * q - 1)
+            xi = x[0][q]
+            for col in range(q, ncols, 2):
+                if col < 2:
+                    f = sc.spherical_jn(l, xi, 0)
+                    g = sc.spherical_jn(l, xi, 1) + f / xi
+                else:
+                    f = cs.spherical_hankel1(l, xi)
+                    g = cs.spherical_hankel1_d(l, xi) + f / xi
+                A = g * (1 + st * zeta) + f * (dperp / xi + st * (dperp / xb + xb * dpar) - st * zeta * xi * dpar)
+                B = f * (zeta + st * (1 + xb * xb * dpar * dpar) - st * zeta * xb * xi * dpar * dpar) + g * zeta * dpar * (xi + st * xb)
+                m[4 * col + p] = (mb1 * A - ma1 * B) / det
+                m[4 * col + p + 2] = (-mb0 * A + ma0 * B) / det
+
+
+cdef void _mie_feibelman(long l, double *x, double complex *epsilon, double complex *mu, double complex *kappa, double complex *kdperp, double complex *kdpar, long n, double complex res[2][2]) nogil:
+    """Calculate the mie coefficients for degree l with Feibelman parameters.
+
+    Same structure as `_mie`. kdperp[i] and kdpar[i] are k0 * d_perp and k0 * d_par of
+    interface i (normal pointing outwards, from medium i to i + 1).
+    """
+    cdef double complex mfull[4][4]
+    cdef double complex mtmp[2][4]  # Column major
+    cdef double complex m[2][4]  # Column major
+    cdef double complex xn[2][2]
+    cdef double complex z[2]
+    cdef double complex nr[2]
+    cdef double complex dperp, dpar
+    cdef char c = b'N'  # Since the matrices are filled accordingly
+    cdef int two = 2, four = 4
+    cdef double complex zone = 1, zzero = 0
+    nr[1] = csqrt(epsilon[0] * mu[0])
+    z[1] = csqrt(mu[0] / epsilon[0])
+    cdef long i
+    for i in range(n):
+        z[0] = z[1]
+        z[1] = csqrt(mu[i + 1] / epsilon[i + 1])
+        nr[0] = nr[1]
+        nr[1] = csqrt(epsilon[i + 1] * mu[i + 1])
+        xn[0][0] = x[i] * (nr[0] - kappa[i])
+        xn[0][1] = x[i] * (nr[0] + kappa[i])
+        xn[1][0] = x[i] * (nr[1] - kappa[i + 1])
+        xn[1][1] = x[i] * (nr[1] + kappa[i + 1])
+        dperp = l * (l + 1) * kdperp[i] / x[i]
+        dpar = kdpar[i] / x[i]
+        if i:
+            _interface_feibelman(l, xn, z, dperp, dpar, 4, &mfull[0][0])
+            zgemm(&c, &c, &four, &two, &four, &zone, &mfull[0][0], &four, &m[0][0], &four, &zzero, &mtmp[0][0], &four)
+            memcpy(&m, &mtmp, 8 * sizeof(double complex))
+        else:
+            _interface_feibelman(l, xn, z, dperp, dpar, 2, &m[0][0])
+    cdef double complex det = 1 / (m[0][0] * m[1][1] - m[1][0] * m[0][1])
+    res[0][0] = (m[0][2] * m[1][1] - m[1][2] * m[0][1]) * det
+    res[0][1] = (-m[0][2] * m[1][0] + m[1][2] * m[0][0]) * det
+    res[1][0] = (m[0][3] * m[1][1] - m[1][3] * m[0][1]) * det
+    res[1][1] = (-m[0][3] * m[1][0] + m[1][3] * m[0][0]) * det
+
+
+cdef void loop_mie_feibelman_D(char **args, np.npy_intp *dims, np.npy_intp *steps, void *data) nogil:
+    cdef np.npy_intp i, j, n = dims[0]
+    cdef double complex res[2][2]
+    cdef double complex epsilon[20]
+    cdef double complex mu[20]
+    cdef double complex kappa[20]
+    cdef double complex kdperp[19]
+    cdef double complex kdpar[19]
+    cdef double x[19]
+    cdef void *func = <void*>data
+    cdef char *ip0 = args[0]
+    cdef char *ip1 = args[1]
+    cdef char *ip2 = args[2]
+    cdef char *ip3 = args[3]
+    cdef char *ip4 = args[4]
+    cdef char *ip5 = args[5]
+    cdef char *ip6 = args[6]
+    cdef char *op0 = args[7]
+    for i in range(n):
+        for j in range(dims[1]):
+            x[j] = (<double*>(ip1 + j * steps[8]))[0]
+            epsilon[j] = (<double complex*>(ip2 + j * steps[9]))[0]
+            mu[j] = (<double complex*>(ip3 + j * steps[10]))[0]
+            kappa[j] = (<double complex*>(ip4 + j * steps[11]))[0]
+            kdperp[j] = (<double complex*>(ip5 + j * steps[12]))[0]
+            kdpar[j] = (<double complex*>(ip6 + j * steps[13]))[0]
+        epsilon[dims[1]] = (<double complex*>(ip2 + dims[1] * steps[9]))[0]
+        mu[dims[1]] = (<double complex*>(ip3 + dims[1] * steps[10]))[0]
+        kappa[dims[1]] = (<double complex*>(ip4 + dims[1] * steps[11]))[0]
+        (<void (*)(long, double*, double complex*, double complex*, double complex*, double complex*, double complex*, long, double complex[2][2]) nogil>func)(<long>(<long*>ip0)[0], x, epsilon, mu, kappa, kdperp, kdpar, dims[1], res)
+        for j in range(2):
+            (<double complex*>(op0 + j * steps[14]))[0] = res[j][0]
+            (<double complex*>(op0 + j * steps[14] + steps[15]))[0] = res[j][1]
+        ip0 += steps[0]
+        ip1 += steps[1]
+        ip2 += steps[2]
+        ip3 += steps[3]
+        ip4 += steps[4]
+        ip5 += steps[5]
+        ip6 += steps[6]
+        op0 += steps[7]
+
+cdef np.PyUFuncGenericFunction gufunc_mie_feibelman_loops[1]
+cdef void *gufunc_mie_feibelman_data[1]
+cdef char gufunc_mie_feibelman_types[8]
+
+gufunc_mie_feibelman_loops[0] = <np.PyUFuncGenericFunction>loop_mie_feibelman_D
+gufunc_mie_feibelman_types[0] = <char>np.NPY_LONG
+gufunc_mie_feibelman_types[1] = <char>np.NPY_DOUBLE
+gufunc_mie_feibelman_types[2] = <char>np.NPY_CDOUBLE
+gufunc_mie_feibelman_types[3] = <char>np.NPY_CDOUBLE
+gufunc_mie_feibelman_types[4] = <char>np.NPY_CDOUBLE
+gufunc_mie_feibelman_types[5] = <char>np.NPY_CDOUBLE
+gufunc_mie_feibelman_types[6] = <char>np.NPY_CDOUBLE
+gufunc_mie_feibelman_types[7] = <char>np.NPY_CDOUBLE
+gufunc_mie_feibelman_data[0] = <void*>_mie_feibelman
+
+mie_feibelman = np.PyUFunc_FromFuncAndDataAndSignature(
+    gufunc_mie_feibelman_loops,
+    gufunc_mie_feibelman_data,
+    gufunc_mie_feibelman_types,
+    1,  # number of supported input types
+    7,  # number of input args
+    1,  # number of output args
+    0,  # `identity` element, never mind this
+    "mie_feibelman",  # function name
+    r"""mie_feibelman(l, x, epsilon, mu, kappa, kdperp, kdpar)
+
+Mie coefficient of degree l in helicity basis including Feibelman d-parameters.
+
+Same as :func:`mie`, but at each interface the Feibelman boundary conditions are used.
+The d-parameters are given per interface (same length as `x`) and multiplied by the
+vacuum wave number, i.e. :math:`k_0 d_\perp` and :math:`k_0 d_\parallel`, analogous to
+the size parameters :math:`k_0 r`. The surface normal points outwards, from medium
+:math:`i` to medium :math:`i + 1`. For chiral media at an interface with nonzero
+d-parameters, the :math:`d_\parallel` condition uses the full chiral displacement field
+:math:`D` (a modeling assumption).
+
+Args:
+    l (integer): Degree :math:`l \geq 1`
+    x (float, array_like): Size parameters
+    epsilon (float or complex, array_like): Relative permittivity
+    mu (float or complex, array_like): Relative permeability
+    kappa (float or complex, array_like): Chirality parameter
+    kdperp (complex, array_like): Perpendicular Feibelman parameter
+        :math:`k_0 d_\perp`
+    kdpar (complex, array_like): Parallel Feibelman parameter :math:`k_0 d_\parallel`
+
+Returns:
+    complex (2, 2)-array
+""",  # docstring
+    0,  # unused
+    "(),(a),(b),(b),(b),(a),(a)->(2,2)"  # signature
 )
