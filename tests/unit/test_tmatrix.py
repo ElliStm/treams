@@ -75,7 +75,7 @@ class TestSphere:
         assert np.allclose(np.asarray(tm1), np.asarray(tm2))
 
     def test_dperp(self):
-        tm = TMatrix.sphere(2, 0.5, 4, [-6 + 1j, 1.5], poltype="parity", dparams=[0.2 + 0.1j, 0])
+        tm = TMatrix.sphere(2, 0.5, 4, [-6 + 1j, 1.5], poltype="parity", dparams=(0.2 + 0.1j, 0))
         tm1 = -0.551993891690600 + 0.436582385750927j
         te1 = -0.600117766858772 - 0.465492516288371j
         tm2 = -0.838787564404666 - 0.163653357328230j
@@ -84,7 +84,7 @@ class TestSphere:
         assert np.allclose(np.asarray(tm), expect, rtol=1e-12, atol=1e-12)
 
     def test_dpar(self):
-        tm = TMatrix.sphere(2, 0.5, 4, [-6 + 1j, 1.5], poltype="parity", dparams=[0, 0.1 - 0.02j])
+        tm = TMatrix.sphere(2, 0.5, 4, [-6 + 1j, 1.5], poltype="parity", dparams=(0, 0.1 - 0.02j))
         tm1 = -0.451016436438867 + 0.445865353959282j
         te1 = -0.638011154595584 - 0.448105833626828j
         tm2 = -0.905328241427257 + 0.067582557811206j
