@@ -16,6 +16,7 @@ interface (Fresnel coefficients).
    mie_cyl
    fresnel
    mie_feibelman
+   fresnel_feibelman
 
 """
 
@@ -824,4 +825,131 @@ Returns:
 """,  # docstring
     0,  # unused
     "(),(a),(b),(b),(b),(a),(a)->(2,2)"  # signature
+)
+
+cdef void _fill_plane_feibelman(double complex k, double complex kz, double complex q2, double s, double complex z, double complex dperp, double complex dpar, double complex sign, double complex *col) nogil:
+    """Fill one column for a helicity plane wave at a planar Feibelman interface.
+
+    The rows are the field combinations continuous across z = 0:
+    E_x + i q d_perp E_z, E_y, H_x + s k d_par H_y, H_y - s k d_par H_x.
+    The column is multiplied by `sign`.
+    """
+    col[0] = sign * (kz - 1j * q2 * dperp) / k
+    col[1] = sign * 1j * s
+    col[2] = sign * s / z * (-1j * kz / k + k * dpar)
+    col[3] = sign * (1 + 1j * kz * dpar) / z
+
+cdef void _fresnel_feibelman(double complex ks[2][2], double complex kzs[2][2], double complex zs[2], double complex dperp, double complex dpar, double complex res[2][2][2][2]) nogil:
+    """Fresnel coefficients with Feibelman parameters.
+
+    Same as `_fresnel` with the Feibelman boundary conditions at z = 0. The normal
+    points from medium 0 to medium 1. For dperp = dpar = 0 it equals `_fresnel`.
+    """
+    cdef double complex mat[4][4]  # Column major
+    cdef double complex rhs[2][4]  # Column major
+    cdef double complex q2 = ks[0][0] * ks[0][0] - kzs[0][0] * kzs[0][0]
+    cdef double sigma_i
+    cdef int four = 4, two = 2, info
+    cdef int ipiv[4]
+    cdef long i, j, p
+    cdef double s
+    for i in range(2):
+        j = 1 - i
+        sigma_i = 1 - 2 * i  # direction of the incident and transmitted waves
+        for p in range(2):
+            s = 2 * p - 1
+            # unknown reflected wave in medium i, travelling in direction j
+            _fill_plane_feibelman(ks[i][p], -sigma_i * kzs[i][p], q2, s, zs[i], dperp, dpar, 1, &mat[p][0])
+            # unknown transmitted wave in medium j, travelling in direction i
+            _fill_plane_feibelman(ks[j][p], sigma_i * kzs[j][p], q2, s, zs[j], dperp, dpar, -1, &mat[p + 2][0])
+            # incident wave of helicity p in medium i
+            _fill_plane_feibelman(ks[i][p], sigma_i * kzs[i][p], q2, s, zs[i], dperp, dpar, -1, &rhs[p][0])
+        zgesv(&four, &two, &mat[0][0], &four, ipiv, &rhs[0][0], &four, &info)
+        for p in range(2):  # incident helicity
+            res[j][i][0][p] = rhs[p][0]
+            res[j][i][1][p] = rhs[p][1]
+            res[i][i][0][p] = rhs[p][2]
+            res[i][i][1][p] = rhs[p][3]
+
+cdef void loop_fresnel_feibelman_D(char **args, np.npy_intp *dims, np.npy_intp *steps, void *data) nogil:
+    cdef np.npy_intp i, j, k, n = dims[0]
+    cdef double complex res[2][2][2][2]
+    cdef double complex ks[2][2]
+    cdef double complex kzs[2][2]
+    cdef double complex zs[2]
+    cdef double complex dperp, dpar
+    cdef void *func = <void*>data
+    cdef char *ip0 = args[0]
+    cdef char *ip1 = args[1]
+    cdef char *ip2 = args[2]
+    cdef char *ip3 = args[3]
+    cdef char *ip4 = args[4]
+    cdef char *op0 = args[5]
+    for i in range(n):
+        for j in range(2):
+            for k in range(2):
+                ks[j][k] = (<double complex*>(ip0 + j * steps[6] + k * steps[7]))[0]
+                kzs[j][k] = (<double complex*>(ip1 + j * steps[8] + k * steps[9]))[0]
+            zs[j] = (<double complex*>(ip2 + j * steps[10]))[0]
+        dperp = (<double complex*>ip3)[0]
+        dpar = (<double complex*>ip4)[0]
+        (<void (*)(double complex[2][2], double complex[2][2], double complex[2], double complex, double complex, double complex[2][2][2][2]) nogil>func)(ks, kzs, zs, dperp, dpar, res)
+        for j in range(2):
+            for k in range(2):
+                (<double complex*>(op0 + j * steps[11] + k * steps[12]))[0] = res[j][k][0][0]
+                (<double complex*>(op0 + j * steps[11] + k * steps[12] + steps[14]))[0] = res[j][k][0][1]
+                (<double complex*>(op0 + j * steps[11] + k * steps[12] + steps[13]))[0] = res[j][k][1][0]
+                (<double complex*>(op0 + j * steps[11] + k * steps[12] + steps[13] + steps[14]))[0] = res[j][k][1][1]
+        ip0 += steps[0]
+        ip1 += steps[1]
+        ip2 += steps[2]
+        ip3 += steps[3]
+        ip4 += steps[4]
+        op0 += steps[5]
+
+cdef np.PyUFuncGenericFunction gufunc_fresnel_feibelman_loops[1]
+cdef void *gufunc_fresnel_feibelman_data[1]
+cdef char gufunc_fresnel_feibelman_types[6]
+
+gufunc_fresnel_feibelman_loops[0] = <np.PyUFuncGenericFunction>loop_fresnel_feibelman_D
+gufunc_fresnel_feibelman_types[0] = <char>np.NPY_CDOUBLE
+gufunc_fresnel_feibelman_types[1] = <char>np.NPY_CDOUBLE
+gufunc_fresnel_feibelman_types[2] = <char>np.NPY_CDOUBLE
+gufunc_fresnel_feibelman_types[3] = <char>np.NPY_CDOUBLE
+gufunc_fresnel_feibelman_types[4] = <char>np.NPY_CDOUBLE
+gufunc_fresnel_feibelman_types[5] = <char>np.NPY_CDOUBLE
+gufunc_fresnel_feibelman_data[0] = <void*>_fresnel_feibelman
+
+fresnel_feibelman = np.PyUFunc_FromFuncAndDataAndSignature(
+    gufunc_fresnel_feibelman_loops,
+    gufunc_fresnel_feibelman_data,
+    gufunc_fresnel_feibelman_types,
+    1,  # number of supported input types
+    5,  # number of input args
+    1,  # number of output args
+    0,  # `identity` element, never mind this
+    "fresnel_feibelman",  # function name
+    r"""fresnel_feibelman(ks, kzs, zs, dperp, dpar)
+
+Fresnel coefficient for a planar interface including Feibelman d-parameters.
+
+Same as :func:`fresnel`, but with the Feibelman boundary conditions at the interface.
+The surface normal points from medium `0` to medium `1`, so the d-parameters are taken
+as given when medium `0` is the metal; if the metal is medium `1`, pass `-dperp` and
+`-dpar`. The d-parameters are given in the inverse unit of `ks` and `kzs`. For chiral
+media with nonzero d-parameters, the :math:`d_\parallel` condition uses the full chiral
+displacement field :math:`D` (a modeling assumption).
+
+Args:
+    ks (float or complex): Wave numbers
+    kzs (float or complex): Z component of the waves
+    zs (float or complex): Impedances
+    dperp (complex): Perpendicular Feibelman parameter
+    dpar (complex): Parallel Feibelman parameter
+
+Returns:
+    complex (2, 2, 2, 2)-array
+""",  # docstring
+    0,  # unused
+    "(2,2),(2,2),(2),(),()->(2,2,2,2)"  # signature
 )
