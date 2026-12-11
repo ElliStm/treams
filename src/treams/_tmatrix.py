@@ -146,7 +146,7 @@ class TMatrix(PhysicsArray):
         if dparams is not None:
             dparams = np.atleast_2d(np.asarray(dparams, complex))
             if dparams.shape != (radii.size, 2):
-                raise ValueError("'dparams' needs one (d_perp, d_par) pair per interface")
+                raise ValueError("'dparams' needs one (d_perp, d_par) per interface")
         dim = SWB.defaultdim(lmax)
         tmat = np.zeros((dim, dim), np.complex128)
         for l in range(1, lmax + 1):  # noqa: E741
